@@ -1,0 +1,191 @@
+rules_version = '2';
+
+// ===============================================================
+// Modelo de datos asumido (Rumbo-PUC — Pontificia Universidad Católica de Chile)
+// ===============================================================
+//
+// Colección: /catalog/{courseId}
+//   Catálogo global base de cursos/ramos de la PUC en Rumbo-PUC.
+//   Lectura pública; creación, actualización y eliminación solo para admins verificados.
+//
+// Colección: /catalogSemesters/{semesterId}
+//   Catálogo global versionado por semestre de la PUC (ej. '2026-2', '2027-TAV', '2027-1').
+//   Lectura pública; creación, actualización y eliminación solo para admins verificados.
+//   Subcolección opcional: /catalogSemesters/{semesterId}/courses/{courseId}
+//     Cursos específicos de un semestre de la PUC.
+//     Lectura pública; creación, actualización y eliminación solo para admins verificados.
+//
+// Colección: /consultations/{consultationId}
+//   Directorio de horarios de consultas filtrado por campus UC
+//   ('San Joaquín', 'Casa Central', 'Lo Contador', 'Oriente', 'Villarrica').
+//   Lectura pública; creación, actualización y eliminación solo para admins verificados.
+//
+// Colección: /users/{userId}
+//   Bóveda privada cifrada de extremo a extremo (E2E, AES-GCM-256) por estudiante.
+//   Solo el propietario (request.auth.uid == userId) puede leer, crear, actualizar
+//   o eliminar su propio documento.
+//   No se exige email_verified a estudiantes regulares para que el registro y la
+//   sincronización inicial funcionen sin fricción.
+//   Campos obligatorios (create y update):
+//     - encrypted: bool (obligatorio, debe ser true)
+//     - alg: string (obligatorio, debe ser 'AES-GCM-256')
+//     - salt: string (obligatorio, 1..256 caracteres; puede rotar al reiniciar la bóveda)
+//     - iv: string (obligatorio, 1..256 caracteres)
+//     - payload: string (obligatorio, 1..900000 caracteres)
+//   Campos opcionales:
+//     - kdf: string (opcional, 1..64 caracteres, ej. 'PBKDF2-SHA256')
+//     - iter: number (opcional, 1..10000000, ej. 120000)
+//     - version: number (opcional, 0..1000000000, contador de versión)
+//     - clientId: string (opcional, 1..128 caracteres, identificador de sesión/cliente)
+//     - updatedAt: string (opcional, 1..64 caracteres, marca temporal ISO 8601)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Funciones auxiliares
+    // ===============================================================
+
+    // Verifica que exista una sesión autenticada en Firebase Auth
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Verifica que el usuario autenticado sea el dueño del recurso (UID)
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verifica que el usuario pertenezca a la lista de administradores autorizados
+    // con correo electrónico verificado en Firebase Auth
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email in [
+          'jorqueragaspar58@gmail.com'
+          // , 'otro.admin@ejemplo.com' // Descomentar y reemplazar para añadir otro administrador
+        ];
+    }
+
+    // Verifica que el documento contenga todos los campos obligatorios
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Verifica que el documento solo contenga los campos permitidos
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Valida un campo string opcional (tipo y longitud acotada)
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data)
+        || (data[field] is string
+          && data[field].size() >= minLen
+          && data[field].size() <= maxLen);
+    }
+
+    // Valida un campo numérico opcional (int o float) dentro de un rango permitido
+    function isValidOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data)
+        || (data[field] is number
+          && data[field] >= minVal
+          && data[field] <= maxVal);
+    }
+
+    // ===============================================================
+    // Validadores de dominio
+    // ===============================================================
+
+    // Valida la estructura del payload cifrado E2E de la bóveda del estudiante.
+    // Se aplica tanto en create como en update sobre request.resource.data
+    // (estado resultante del documento) para prevenir el "Update Bypass" y la
+    // contaminación de esquema.
+    function isValidEncryptedVault(data) {
+      let allowedKeys = [
+        'encrypted',
+        'alg',
+        'kdf',
+        'iter',
+        'salt',
+        'iv',
+        'payload',
+        'version',
+        'clientId',
+        'updatedAt'
+      ];
+      let requiredKeys = ['encrypted', 'alg', 'salt', 'iv', 'payload'];
+
+      return hasOnlyAllowedFields(data, allowedKeys)
+        && hasRequiredFields(data, requiredKeys)
+        && data.encrypted is bool
+        && data.encrypted == true
+        && data.alg is string
+        && data.alg == 'AES-GCM-256'
+        && data.salt is string
+        && data.salt.size() > 0
+        && data.salt.size() <= 256
+        && data.iv is string
+        && data.iv.size() > 0
+        && data.iv.size() <= 256
+        && data.payload is string
+        && data.payload.size() > 0
+        && data.payload.size() <= 900000
+        && isValidOptionalString(data, 'kdf', 1, 64)
+        && isValidOptionalNumber(data, 'iter', 1, 10000000)
+        && isValidOptionalNumber(data, 'version', 0, 1000000000)
+        && isValidOptionalString(data, 'clientId', 1, 128)
+        && isValidOptionalString(data, 'updatedAt', 1, 64);
+    }
+
+    // ===============================================================
+    // Reglas por colección (Rumbo-PUC)
+    // ===============================================================
+
+    // Catálogo global base de cursos PUC:
+    // - Lectura pública para que todos los estudiantes consulten los cursos disponibles.
+    // - Escritura restringida a administradores autorizados con correo verificado.
+    match /catalog/{courseId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Catálogo global versionado por semestre PUC (ej. 2026-2, 2027-TAV, 2027-1):
+    // - Lectura pública para todos los estudiantes.
+    // - Escritura restringida a administradores autorizados con correo verificado.
+    match /catalogSemesters/{semesterId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+
+      // Subcolección opcional de cursos por semestre PUC
+      match /courses/{courseId} {
+        allow read: if true;
+        allow create, update, delete: if isAdmin();
+      }
+    }
+
+    // Directorio de horarios de consultas por campus UC
+    // (San Joaquín, Casa Central, Lo Contador, Oriente, Villarrica):
+    // - Lectura pública para todos los estudiantes.
+    // - Escritura restringida a administradores autorizados con correo verificado.
+    match /consultations/{consultationId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Bóveda privada cifrada E2E por estudiante:
+    // - Aislamiento estricto por UID (sin exigir email_verified a estudiantes).
+    // - create y update validan estructura, tipos y límites de tamaño sobre request.resource.data.
+    match /users/{userId} {
+      allow read, delete: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidEncryptedVault(request.resource.data);
+    }
+
+    // Denegar por defecto cualquier otra colección o subcolección no declarada
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
